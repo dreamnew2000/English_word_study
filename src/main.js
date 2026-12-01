@@ -41,8 +41,43 @@ document.querySelectorAll('.nav a').forEach((a) => {
 const REMOTE_URL = 'https://dreamnew2000.github.io/English_word_study';
 const APK_URL = `${REMOTE_URL}/Memora-debug.apk`;
 
+const hasNativeNaverSync = () => !!(window.MemoraNative && typeof window.MemoraNative.syncNaverWordbook === 'function');
+const isNativeNaverLoggedIn = () => {
+  try { return !!(hasNativeNaverSync() && window.MemoraNative.isNaverLoggedIn?.()); } catch { return false; }
+};
+const formatSyncTime = (ts) => {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+  } catch { return ''; }
+};
+
 async function syncWords(silent) {
   store.pullNativeIfNewer();
+
+  // 안드로이드 앱: 네이버 단어장 API와 실시간 직접 동기화
+  if (hasNativeNaverSync()) {
+    if (!silent) {
+      store.save();
+      const loggedIn = isNativeNaverLoggedIn();
+      toast(loggedIn ? '🔄 네이버 단어장 실시간 동기화 중…' : '🔐 네이버 로그인 후 실시간 동기화합니다');
+      window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', true);
+      return 0;
+    }
+    // 앱 최초 실행(silent) 시: 단어가 비어있으면 내장 words.json 부트스트랩 + 로그인 상태면 자동 백그라운드 동기화
+    let added = 0;
+    if (!Object.keys(S().words).length) {
+      try {
+        const r = await fetch('./words.json?t=' + Date.now());
+        if (r.ok) { const j = await r.json(); added += store.importWords(j.words || []); }
+      } catch { /* ignore */ }
+    }
+    if (isNativeNaverLoggedIn()) {
+      window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', false);
+    }
+    return added;
+  }
+
   let added = 0;
   try {
     const r = await fetch('./words.json?t=' + Date.now());
@@ -64,6 +99,12 @@ async function syncWords(silent) {
   return added;
 }
 async function naverLogin(btn) {
+  if (hasNativeNaverSync()) {
+    store.save();
+    toast(isNativeNaverLoggedIn() ? '🔄 네이버 단어장 실시간 동기화 중…' : '🔐 네이버 로그인 창을 엽니다…');
+    window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', true);
+    return;
+  }
   if (window.MemoraNative) {
     await syncWords(false);
     router();
@@ -93,13 +134,21 @@ function home() {
   const next7 = [...Array(7)].map((_, i) => { const dt = addDays(today(), i); return { dt, n: fc[dt] || 0 }; });
   const max7 = Math.max(1, ...next7.map((x) => x.n));
   const pct = Math.round(((learnedNew + d.reviewed.length) / Math.max(1, nw.length + d.reviewed.length + due.length)) * 100);
+  const naverLinked = isNativeNaverLoggedIn();
+  const lastSyncTs = hasNativeNaverSync() ? Number(window.MemoraNative.getLastNaverSyncAt?.() || 0) : 0;
+  const syncSub = hasNativeNaverSync()
+    ? (naverLinked ? ` · 🟢 네이버 실시간 연동${lastSyncTs ? ` (${formatSyncTime(lastSyncTs)})` : ''}` : ' · 네이버 로그인 시 실시간 동기화')
+    : '';
+  const syncBtnLabel = hasNativeNaverSync()
+    ? (naverLinked ? '🔄 네이버 실시간 동기화' : '🔐 네이버 로그인 연동')
+    : '🔄 단어장 동기화';
 
   $view.innerHTML = `
   <div class="head"><div><h1>안녕하세요 👋 <span class="grad-text">오늘의 학습</span></h1>
-    <p class="sub">${new Date().toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'long' })} · 인출 연습 + 간격 반복으로 오래 기억하세요</p></div>
+    <p class="sub">${new Date().toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'long' })} · 인출 연습 + 간격 반복${syncSub}</p></div>
     <div class="row">
       <a class="btn" href="${window.MemoraNative ? APK_URL : './Memora-debug.apk'}" download="Memora-debug.apk" target="_blank">📲 위젯 앱(APK) ${window.MemoraNative ? '업데이트' : '받기'}</a>
-      <button class="btn" id="btn-sync">🔄 단어장 동기화</button>
+      <button class="btn" id="btn-sync">${syncBtnLabel}</button>
     </div></div>
 
   <div class="glass cta">
@@ -129,7 +178,10 @@ function home() {
         <div style="font-size:12px;color:var(--muted)">${i ? new Date(x.dt).toLocaleDateString('ko-KR', { weekday: 'short' }) : '오늘'}</div></div>`).join('')}
       </div></div>
   </div>`;
-  document.getElementById('btn-sync').onclick = async () => { await syncWords(); home(); };
+  document.getElementById('btn-sync').onclick = async () => {
+    await syncWords(false);
+    if (!hasNativeNaverSync()) home();
+  };
 }
 const stat = (ic, l, v) => `<div class="glass card stat"><div class="ic">${ic}</div><div class="v">${v}</div><div class="l">${l}</div></div>`;
 
@@ -574,7 +626,7 @@ function dayDetail(iso) {
 function words() {
   const all = Object.values(S().words).sort((a, b) => a.order - b.order);
   const render = (q = '') => {
-    const rows = all.filter((w) => !q || w.word.toLowerCase().includes(q) || w.meaning?.includes(q)).slice(0, 300).map((w) => {
+    const rows = all.filter((w) => !q || w.word.toLowerCase().includes(q) || w.meaning?.includes(q)).slice(0, 2000).map((w) => {
       const c = S().cards[w.id];
       const st = !c ? '<span class="pill new">새 단어</span>' : c.S > 21 ? '<span class="pill master">장기 기억</span>' : '<span class="pill learn">학습 중</span>';
       const r = c ? Math.round(retrievability((Date.now() - c.last) / 86400000, c.S) * 100) + '%' : '-';
@@ -586,7 +638,7 @@ function words() {
     document.querySelectorAll('[data-say]').forEach((b) => (b.onclick = () => speak(b.dataset.say)));
   };
   $view.innerHTML = `<div class="head"><div><h1>📚 단어장</h1><p class="sub">네이버 단어장 ${all.length}개 · R = 현재 기억 확률(FSRS)</p></div>
-    <div class="row"><input id="q" placeholder="🔍 검색" style="width:220px"/><button class="btn primary" id="btn-naver2">🔐 네이버에서 다시 가져오기</button></div></div>
+    <div class="row"><input id="q" placeholder="🔍 검색" style="width:220px"/><button class="btn primary" id="btn-naver2">${hasNativeNaverSync() && isNativeNaverLoggedIn() ? '🔄 네이버 실시간 동기화' : '🔐 네이버에서 다시 가져오기'}</button></div></div>
     <div class="glass card" style="overflow:auto"><table><thead><tr><th>단어</th><th>뜻</th><th>상태</th><th>R</th><th>다음 복습</th><th></th></tr></thead><tbody id="tbody"></tbody></table></div>`;
   render();
   document.getElementById('q').oninput = (e) => render(e.target.value.trim().toLowerCase());
@@ -596,6 +648,9 @@ function words() {
 // ---------- Settings ----------
 function settings() {
   const s = S().settings;
+  const naverNative = hasNativeNaverSync();
+  const naverLinked = isNativeNaverLoggedIn();
+  const lastSyncTs = naverNative ? Number(window.MemoraNative.getLastNaverSyncAt?.() || 0) : 0;
   $view.innerHTML = `<div class="head"><div><h1>⚙️ 설정</h1></div></div>
   <div class="grid g2"><div class="glass card">
     <div class="field"><label>하루 새 단어 수</label><input type="number" id="set-daily" min="5" max="100" value="${s.daily}"/></div>
@@ -608,7 +663,18 @@ function settings() {
     <div class="field"><label>네이버 단어장 ID (wbId)</label><input id="set-wb" value="${esc(s.wbId || 'b06ed90bdee3585aaa75cb03db86beff')}"/></div>
     <div class="row" style="justify-content:flex-start"><button class="btn primary" id="btn-save">저장</button><button class="btn" id="btn-test-voice">🔊 음성 테스트</button></div>
   </div>
-  <div class="glass card"><h2>📱 안드로이드 홈 화면 위젯</h2>
+  <div class="glass card">
+    ${naverNative ? `<h2>📗 네이버 단어장 실시간 동기화</h2>
+    <p class="sub" style="font-size:14px;line-height:1.6;margin-bottom:12px">
+      ${naverLinked
+        ? `🟢 <b>실시간 연동 중</b>${lastSyncTs ? ` (마지막 동기화: ${new Date(lastSyncTs).toLocaleString('ko-KR')})` : ''}<br/>앱을 열거나 동기화 버튼을 누르면 네이버 단어장의 새 단어를 자동으로 가져옵니다.`
+        : '⚪ <b>로그인 필요</b><br/>최초 1회 네이버에 로그인하면 기기 내부에만 세션이 안전하게 저장되며, 이후 실시간으로 새 단어를 자동 동기화합니다.'}
+    </p>
+    <div class="row" style="justify-content:flex-start;margin-bottom:20px">
+      <button class="btn primary" id="btn-naver-sync-now">${naverLinked ? '🔄 지금 네이버 동기화' : '🔐 네이버 로그인 연동'}</button>
+      ${naverLinked ? '<button class="btn" id="btn-naver-relogin">계정 전환</button><button class="btn" id="btn-naver-logout" style="color:var(--bad)">로그아웃</button>' : ''}
+    </div>` : ''}
+    <h2>📱 안드로이드 홈 화면 위젯</h2>
     <p class="sub" style="font-size:14px;line-height:1.6;margin-bottom:12px">홈 화면에서 바로 오늘의 단어·복습 단어를 확인하고, <b>뜻 보기(인출 연습) → ✓ 외웠어요 / ✗ 몰라요 · 단어장 예문 · 원어민 발음(🔊)</b>을 실행할 수 있습니다. 위젯에서 평가한 기록은 앱과 달력에 즉시 연동됩니다.</p>
     <div class="row" style="justify-content:flex-start;margin-bottom:20px">
       <button class="btn primary" id="btn-pin-widget">📌 홈 화면에 위젯 추가</button>
@@ -634,6 +700,29 @@ function settings() {
     store.save(); toast('✅ 저장되었습니다');
   };
   $('btn-test-voice').onclick = () => speak('Consistent retrieval practice makes memories last.', { rate: +$('set-rate').value });
+  if ($('btn-naver-sync-now')) {
+    $('btn-naver-sync-now').onclick = () => {
+      s.wbId = $('set-wb').value.trim();
+      store.save();
+      toast(naverLinked ? '🔄 네이버 단어장 실시간 동기화 중…' : '🔐 네이버 로그인 창을 엽니다…');
+      window.MemoraNative.syncNaverWordbook(s.wbId || '', true);
+    };
+  }
+  if ($('btn-naver-relogin')) {
+    $('btn-naver-relogin').onclick = () => {
+      s.wbId = $('set-wb').value.trim();
+      store.save();
+      window.MemoraNative.logoutNaver();
+      window.MemoraNative.openNaverLogin(s.wbId || '');
+    };
+  }
+  if ($('btn-naver-logout')) {
+    $('btn-naver-logout').onclick = () => {
+      window.MemoraNative.logoutNaver();
+      toast('🔓 네이버 로그아웃되었습니다');
+      settings();
+    };
+  }
   $('btn-pin-widget').onclick = () => {
     if (window.MemoraNative?.requestPinWidget) {
       const ok = window.MemoraNative.requestPinWidget();
@@ -658,6 +747,22 @@ window.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('memora-native-updated', () => {
   if (store.pullNativeIfNewer()) router();
+});
+window.addEventListener('memora-naver-sync', (e) => {
+  const d = e.detail || {};
+  const pulled = store.pullNativeIfNewer();
+  if (pulled || d.ok) router();
+  if (d.ok) {
+    if (!d.silent || d.added > 0) {
+      toast(
+        d.added > 0
+          ? `✅ 네이버 실시간 동기화: 새 단어 +${d.added}개 (전체 ${d.total}개)`
+          : `✅ 네이버 단어장 최신 상태 (전체 ${d.total}개)`
+      );
+    }
+  } else if (!d.silent) {
+    toast(d.error || '네이버 동기화에 실패했습니다');
+  }
 });
 store.pullNativeIfNewer();
 router();

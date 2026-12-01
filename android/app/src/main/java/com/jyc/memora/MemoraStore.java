@@ -128,7 +128,8 @@ public class MemoraStore {
 
     private static void saveStateInternal(Context ctx, JSONObject state) {
         try {
-            state.put("updatedAt", System.currentTimeMillis());
+            long prev = state.optLong("updatedAt", 0L);
+            state.put("updatedAt", Math.max(System.currentTimeMillis(), prev + 1L));
             prefs(ctx).edit().putString(KEY_STATE, state.toString()).apply();
         } catch (Exception ignored) {}
     }
@@ -136,6 +137,136 @@ public class MemoraStore {
     public static synchronized String getRawStateJson(Context ctx) {
         JSONObject st = loadState(ctx);
         return st.toString();
+    }
+
+    public static synchronized String getConfiguredWbId(Context ctx) {
+        JSONObject st = loadState(ctx);
+        JSONObject settings = st.optJSONObject("settings");
+        return settings != null ? settings.optString("wbId", "") : "";
+    }
+
+    public static synchronized java.util.Set<String> getExistingWordSet(Context ctx) {
+        java.util.Set<String> set = new java.util.HashSet<>();
+        JSONObject st = loadState(ctx);
+        JSONObject words = st.optJSONObject("words");
+        if (words == null) return set;
+        Iterator<String> keys = words.keys();
+        while (keys.hasNext()) {
+            JSONObject w = words.optJSONObject(keys.next());
+            if (w == null) continue;
+            String word = w.optString("word", "").trim().toLowerCase(Locale.US);
+            if (!word.isEmpty()) set.add(word);
+        }
+        return set;
+    }
+
+    /**
+     * Merges freshly fetched Naver Wordbook items into local MemoraStore.
+     * - Existing words keep their id, order, and all FSRS/calendar study history.
+     * - Brand-new words are placed at the front (smaller order) so they appear immediately
+     *   at the top of the word list and are prioritized in upcoming daily new words.
+     * @return int[]{ added, updated, total }
+     */
+    public static synchronized int[] mergeNaverWords(Context ctx, List<JSONObject> incoming) {
+        JSONObject state = loadState(ctx);
+        JSONObject wordsObj = state.optJSONObject("words");
+        if (wordsObj == null) {
+            wordsObj = new JSONObject();
+            try { state.put("words", wordsObj); } catch (Exception ignored) {}
+        }
+
+        java.util.HashMap<String, JSONObject> existingByWord = new java.util.HashMap<>();
+        int minOrder = 0;
+        boolean hasExisting = false;
+        Iterator<String> keys = wordsObj.keys();
+        while (keys.hasNext()) {
+            JSONObject w = wordsObj.optJSONObject(keys.next());
+            if (w == null) continue;
+            String key = w.optString("word", "").trim().toLowerCase(Locale.US);
+            if (!key.isEmpty()) existingByWord.put(key, w);
+            int ord = w.optInt("order", 0);
+            if (!hasExisting || ord < minOrder) {
+                minOrder = ord;
+                hasExisting = true;
+            }
+        }
+
+        List<JSONObject> brandNew = new ArrayList<>();
+        int updated = 0;
+
+        for (JSONObject item : incoming) {
+            if (item == null) continue;
+            String word = item.optString("word", "").trim();
+            if (word.isEmpty()) continue;
+            String key = word.toLowerCase(Locale.US);
+            JSONObject ex = existingByWord.get(key);
+            if (ex != null) {
+                boolean changed = false;
+                try {
+                    JSONArray newEx = item.optJSONArray("examples");
+                    JSONArray oldEx = ex.optJSONArray("examples");
+                    if (newEx != null && newEx.length() > 0 && (oldEx == null || oldEx.length() == 0)) {
+                        ex.put("examples", newEx);
+                        changed = true;
+                    }
+                    String newPart = item.optString("part", "");
+                    if (!newPart.isEmpty() && ex.optString("part", "").isEmpty()) {
+                        ex.put("part", newPart);
+                        changed = true;
+                    }
+                    String newPron = item.optString("pron", "");
+                    if (!newPron.isEmpty() && ex.optString("pron", "").isEmpty()) {
+                        ex.put("pron", newPron);
+                        changed = true;
+                    }
+                    String newMeaning = item.optString("meaning", "");
+                    if (!newMeaning.isEmpty() && ex.optString("meaning", "").isEmpty()) {
+                        ex.put("meaning", newMeaning);
+                        changed = true;
+                    }
+                } catch (Exception ignored) {}
+                if (changed) updated++;
+            } else {
+                brandNew.add(item);
+            }
+        }
+
+        int added = 0;
+        int nextOrder = hasExisting ? (minOrder - brandNew.size()) : 0;
+        int suffixBase = wordsObj.length();
+
+        for (JSONObject item : brandNew) {
+            try {
+                String word = item.optString("word", "").trim();
+                String rawId = item.optString("id", word).replaceAll("\\W", "");
+                if (rawId.length() > 40) rawId = rawId.substring(0, 40);
+                String id = "w" + rawId + "_" + (suffixBase + added);
+                while (wordsObj.has(id)) {
+                    suffixBase++;
+                    id = "w" + rawId + "_" + (suffixBase + added);
+                }
+                JSONObject w = new JSONObject();
+                w.put("id", id);
+                w.put("word", word);
+                w.put("pron", item.optString("pron", ""));
+                w.put("part", item.optString("part", ""));
+                w.put("meaning", item.optString("meaning", ""));
+                JSONArray ex = item.optJSONArray("examples");
+                if (ex != null) w.put("examples", ex);
+                w.put("order", nextOrder++);
+                wordsObj.put(id, w);
+                added++;
+            } catch (Exception ignored) {}
+        }
+
+        if (added > 0 || updated > 0) {
+            String today = todayIso();
+            ensureTodaysNew(state, today);
+            updateDayDone(state, today);
+            saveStateInternal(ctx, state);
+        }
+
+        return new int[]{ added, updated, wordsObj.length() };
     }
 
     private static JSONObject createDefaultState() {

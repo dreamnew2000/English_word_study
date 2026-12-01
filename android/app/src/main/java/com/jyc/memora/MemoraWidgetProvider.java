@@ -29,6 +29,20 @@ public class MemoraWidgetProvider extends AppWidgetProvider {
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
         updateAllWidgets(context);
+        if (NaverSyncHelper.shouldAutoSyncInWidget(context)) {
+            final PendingResult pr = goAsync();
+            final Context appCtx = context.getApplicationContext();
+            NaverSyncHelper.syncAsync(appCtx, "", result -> {
+                try {
+                    if (result.ok && (result.added > 0 || result.updated > 0)) {
+                        updateAllWidgets(appCtx);
+                        MainActivity.notifyWebIfRunning();
+                    }
+                } finally {
+                    if (pr != null) pr.finish();
+                }
+            });
+        }
     }
 
     @Override

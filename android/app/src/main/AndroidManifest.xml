@@ -30,6 +30,13 @@
 
         </activity>
 
+        <activity
+            android:name=".NaverLoginActivity"
+            android:label="네이버 단어장 로그인"
+            android:theme="@style/AppTheme.NoActionBar"
+            android:configChanges="orientation|keyboardHidden|screenSize"
+            android:exported="false" />
+
         <!-- Memora Home Screen Vocabulary Widget -->
         <receiver
             android:name=".MemoraWidgetProvider"
