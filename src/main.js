@@ -42,6 +42,7 @@ const REMOTE_URL = 'https://dreamnew2000.github.io/English_word_study';
 const APK_URL = `${REMOTE_URL}/Memora-debug.apk`;
 
 const hasNativeNaverSync = () => !!(window.MemoraNative && typeof window.MemoraNative.syncNaverWordbook === 'function');
+const hasNativeWordbookPicker = () => !!(window.MemoraNative && typeof window.MemoraNative.fetchNaverWordbooks === 'function');
 const isNativeNaverLoggedIn = () => {
   try { return !!(hasNativeNaverSync() && window.MemoraNative.isNaverLoggedIn?.()); } catch { return false; }
 };
@@ -51,17 +52,149 @@ const formatSyncTime = (ts) => {
     return new Date(ts).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
   } catch { return ''; }
 };
+const getCachedWordbooks = () => {
+  try {
+    if (window.MemoraNative?.getCachedNaverWordbooks) {
+      const parsed = JSON.parse(window.MemoraNative.getCachedNaverWordbooks() || '[]');
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch { /* ignore */ }
+  return [];
+};
+const getSelectedWbIds = () => {
+  const sel = S().settings?.selectedWbIds;
+  if (Array.isArray(sel) && sel.length) return sel;
+  return S().settings?.wbId ? [S().settings.wbId] : [store.DEFAULT_WB_ID];
+};
+const getActiveWordbookLabel = () => {
+  const cached = getCachedWordbooks();
+  const sel = getSelectedWbIds();
+  if (!cached.length) return '';
+  const names = sel.map((id) => cached.find((b) => b.id === id)?.name).filter(Boolean);
+  if (!names.length) return '';
+  return names.length <= 2 ? names.join(' · ') : `${names.slice(0, 2).join(' · ')} 외 ${names.length - 2}개`;
+};
+
+function closeWordbookPicker() {
+  document.getElementById('wb-modal')?.remove();
+}
+
+function renderWordbookPickerModal({ loading = false, wordbooks = [], selectedIds = [], error = '' } = {}) {
+  closeWordbookPicker();
+  const modal = document.createElement('div');
+  modal.id = 'wb-modal';
+  modal.className = 'modal-backdrop';
+  const selSet = new Set(selectedIds.length ? selectedIds : getSelectedWbIds());
+
+  let bodyHTML = '';
+  if (loading) {
+    bodyHTML = `<div style="padding:24px 0;text-align:center">
+      <div class="skeleton" style="margin-bottom:10px"></div>
+      <div class="skeleton" style="width:75%;margin:0 auto 12px"></div>
+      <p class="sub" style="font-size:14px">네이버 영어사전 단어장 목록을 불러오는 중…</p></div>`;
+  } else if (error) {
+    bodyHTML = `<div class="note" style="border-color:var(--bad)">${esc(error)}</div>
+      <div class="wb-actions"><button class="btn primary" id="wb-retry">다시 시도</button><button class="btn" id="wb-close2">닫기</button></div>`;
+  } else if (!wordbooks.length) {
+    bodyHTML = `<p class="sub" style="padding:18px 0;text-align:center">불러온 네이버 단어장이 없습니다.</p>
+      <div class="wb-actions"><button class="btn" id="wb-close2">닫기</button></div>`;
+  } else {
+    bodyHTML = `
+      <p class="sub" style="font-size:13px;line-height:1.5;margin:0">동기화할 단어장을 선택하세요 (여러 개 선택 가능).<br/>기존 학습·복습 기록은 그대로 보존되며, 선택한 단어장이 학습·위젯에 표시됩니다.</p>
+      <div class="wb-actions" style="margin-top:-4px">
+        <button class="btn" id="wb-sel-all" style="padding:8px 10px;font-size:13px">전체 선택</button>
+        <button class="btn" id="wb-sel-none" style="padding:8px 10px;font-size:13px">선택 해제</button>
+      </div>
+      <div class="wb-list" id="wb-list">
+        ${wordbooks.map((wb) => {
+          const checked = selSet.has(wb.id);
+          const cnt = typeof wb.count === 'number' && wb.count >= 0 ? `<span class="wb-cnt">${wb.count}단어</span>` : '';
+          return `<label class="wb-item ${checked ? 'checked' : ''}" data-wbid="${esc(wb.id)}">
+            <input type="checkbox" value="${esc(wb.id)}" ${checked ? 'checked' : ''}/>
+            <span class="wb-name">${wb.isDefault ? '⭐ ' : '📗 '}${esc(wb.name)}</span>
+            ${cnt}
+          </label>`;
+        }).join('')}
+      </div>
+      <div class="wb-actions">
+        <button class="btn" id="wb-close2" style="flex:0 0 auto">취소</button>
+        <button class="btn primary" id="wb-apply">🔄 선택한 단어장 동기화 (<span id="wb-sel-cnt">${selSet.size}</span>개)</button>
+      </div>`;
+  }
+
+  modal.innerHTML = `<div class="modal-card">
+    <div class="modal-head"><h2>📂 동기화할 단어장 선택</h2><button class="btn" id="wb-close" style="padding:6px 12px">✕</button></div>
+    ${bodyHTML}
+  </div>`;
+
+  document.body.appendChild(modal);
+  modal.addEventListener('click', (e) => { if (e.target === modal) closeWordbookPicker(); });
+  document.getElementById('wb-close')?.addEventListener('click', closeWordbookPicker);
+  document.getElementById('wb-close2')?.addEventListener('click', closeWordbookPicker);
+  document.getElementById('wb-retry')?.addEventListener('click', () => openWordbookPicker());
+
+  if (!loading && !error && wordbooks.length) {
+    const updateCount = () => {
+      const boxes = [...modal.querySelectorAll('#wb-list input[type="checkbox"]')];
+      const count = boxes.filter((b) => b.checked).length;
+      const el = document.getElementById('wb-sel-cnt');
+      if (el) el.textContent = String(count);
+      const applyBtn = document.getElementById('wb-apply');
+      if (applyBtn) applyBtn.disabled = count === 0;
+      boxes.forEach((b) => b.closest('.wb-item')?.classList.toggle('checked', b.checked));
+    };
+    modal.querySelectorAll('#wb-list input[type="checkbox"]').forEach((cb) => cb.addEventListener('change', updateCount));
+    document.getElementById('wb-sel-all')?.addEventListener('click', () => {
+      modal.querySelectorAll('#wb-list input[type="checkbox"]').forEach((cb) => { cb.checked = true; });
+      updateCount();
+    });
+    document.getElementById('wb-sel-none')?.addEventListener('click', () => {
+      modal.querySelectorAll('#wb-list input[type="checkbox"]').forEach((cb) => { cb.checked = false; });
+      updateCount();
+    });
+    document.getElementById('wb-apply')?.addEventListener('click', () => {
+      const picked = [...modal.querySelectorAll('#wb-list input[type="checkbox"]:checked')].map((b) => b.value);
+      if (!picked.length) { toast('최소 1개 이상의 단어장을 선택해 주세요.'); return; }
+      S().settings.selectedWbIds = picked;
+      S().settings.wbId = picked[0];
+      store.save();
+      closeWordbookPicker();
+      toast(`🔄 선택한 단어장 ${picked.length}개 실시간 동기화 중…`);
+      if (window.MemoraNative?.syncNaverWordbooks) {
+        window.MemoraNative.syncNaverWordbooks(JSON.stringify(picked), true);
+      } else {
+        window.MemoraNative.syncNaverWordbook(picked[0], true);
+      }
+    });
+    updateCount();
+  }
+}
+
+function openWordbookPicker() {
+  if (!hasNativeWordbookPicker()) {
+    toast('안드로이드 앱(APK)에서 네이버 단어장 목록을 선택할 수 있습니다.');
+    return;
+  }
+  store.save();
+  renderWordbookPickerModal({ loading: true });
+  window.MemoraNative.fetchNaverWordbooks(true);
+}
 
 async function syncWords(silent) {
   store.pullNativeIfNewer();
 
   // 안드로이드 앱: 네이버 단어장 API와 실시간 직접 동기화
   if (hasNativeNaverSync()) {
+    const sel = getSelectedWbIds();
     if (!silent) {
       store.save();
       const loggedIn = isNativeNaverLoggedIn();
       toast(loggedIn ? '🔄 네이버 단어장 실시간 동기화 중…' : '🔐 네이버 로그인 후 실시간 동기화합니다');
-      window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', true);
+      if (window.MemoraNative.syncNaverWordbooks) {
+        window.MemoraNative.syncNaverWordbooks(JSON.stringify(sel), true);
+      } else {
+        window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', true);
+      }
       return 0;
     }
     // 앱 최초 실행(silent) 시: 단어가 비어있으면 내장 words.json 부트스트랩 + 로그인 상태면 자동 백그라운드 동기화
@@ -73,7 +206,11 @@ async function syncWords(silent) {
       } catch { /* ignore */ }
     }
     if (isNativeNaverLoggedIn()) {
-      window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', false);
+      if (window.MemoraNative.syncNaverWordbooks) {
+        window.MemoraNative.syncNaverWordbooks(JSON.stringify(sel), false);
+      } else {
+        window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', false);
+      }
     }
     return added;
   }
@@ -100,9 +237,7 @@ async function syncWords(silent) {
 }
 async function naverLogin(btn) {
   if (hasNativeNaverSync()) {
-    store.save();
-    toast(isNativeNaverLoggedIn() ? '🔄 네이버 단어장 실시간 동기화 중…' : '🔐 네이버 로그인 창을 엽니다…');
-    window.MemoraNative.syncNaverWordbook(S().settings.wbId || '', true);
+    await syncWords(false);
     return;
   }
   if (window.MemoraNative) {
@@ -123,37 +258,44 @@ async function naverLogin(btn) {
 
 // ---------- Home ----------
 function home() {
-  const total = Object.keys(S().words).length;
-  if (!total) return onboarding();
+  const activeList = store.activeWords();
+  const total = activeList.length || Object.keys(S().words).length;
+  if (!Object.keys(S().words).length) return onboarding();
   const nw = store.todaysNew();
   const d = store.dayRec();
   const due = store.dueReviews();
   const learnedNew = d.learned.length;
-  const mastered = Object.values(S().cards).filter((c) => c.S > 21).length;
+  const activeIdSet = new Set(activeList.map((w) => w.id));
+  const activeCards = Object.entries(S().cards).filter(([id]) => activeIdSet.has(id));
+  const mastered = activeCards.filter(([, c]) => c.S > 21).length;
   const fc = store.forecast();
   const next7 = [...Array(7)].map((_, i) => { const dt = addDays(today(), i); return { dt, n: fc[dt] || 0 }; });
   const max7 = Math.max(1, ...next7.map((x) => x.n));
   const pct = Math.round(((learnedNew + d.reviewed.length) / Math.max(1, nw.length + d.reviewed.length + due.length)) * 100);
   const naverLinked = isNativeNaverLoggedIn();
   const lastSyncTs = hasNativeNaverSync() ? Number(window.MemoraNative.getLastNaverSyncAt?.() || 0) : 0;
+  const wbLabel = getActiveWordbookLabel();
   const syncSub = hasNativeNaverSync()
-    ? (naverLinked ? ` · 🟢 네이버 실시간 연동${lastSyncTs ? ` (${formatSyncTime(lastSyncTs)})` : ''}` : ' · 네이버 로그인 시 실시간 동기화')
+    ? (naverLinked
+      ? ` · 🟢 ${wbLabel || '네이버 실시간 연동'}${lastSyncTs ? ` (${formatSyncTime(lastSyncTs)})` : ''}`
+      : ' · 네이버 로그인 시 실시간 동기화')
     : '';
   const syncBtnLabel = hasNativeNaverSync()
-    ? (naverLinked ? '🔄 네이버 실시간 동기화' : '🔐 네이버 로그인 연동')
+    ? (naverLinked ? '🔄 실시간 동기화' : '🔐 네이버 로그인 연동')
     : '🔄 단어장 동기화';
 
   $view.innerHTML = `
   <div class="head"><div><h1>안녕하세요 👋 <span class="grad-text">오늘의 학습</span></h1>
     <p class="sub">${new Date().toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'long' })} · 인출 연습 + 간격 반복${syncSub}</p></div>
     <div class="row">
-      <a class="btn" href="${window.MemoraNative ? APK_URL : './Memora-debug.apk'}" download="Memora-debug.apk" target="_blank">📲 위젯 앱(APK) ${window.MemoraNative ? '업데이트' : '받기'}</a>
+      ${hasNativeWordbookPicker() ? '<button class="btn" id="btn-pick-wb">📂 단어장 선택</button>' : ''}
       <button class="btn" id="btn-sync">${syncBtnLabel}</button>
+      <a class="btn" href="${window.MemoraNative ? APK_URL : './Memora-debug.apk'}" download="Memora-debug.apk" target="_blank">📲 앱 ${window.MemoraNative ? '업데이트' : '받기'}</a>
     </div></div>
 
   <div class="glass cta">
     <div class="cta-header"><h2 style="margin-bottom:6px;font-size:22px">${d.done ? '🎉 오늘 목표 달성!' : '오늘 해야 할 학습'}</h2>
-      <p class="sub" style="margin-bottom:14px;font-size:15px">새 단어 ${learnedNew}/${nw.length} · 복습 남음 ${due.length}개</p>
+      <p class="sub" style="margin-bottom:14px;font-size:15px">${wbLabel ? `📗 ${esc(wbLabel)} · ` : ''}새 단어 ${learnedNew}/${nw.length} · 복습 남음 ${due.length}개</p>
       <div class="progress"><i style="width:${pct}%"></i></div></div>
     <div class="row">
       <a class="btn primary lg" id="btn-start-learn" href="#/learn">✨ 새 단어 ${nw.length - learnedNew}</a>
@@ -163,8 +305,8 @@ function home() {
 
   <div class="grid g4" style="margin:20px 0">
     ${stat('🔥', '연속 학습', store.streak() + '일')}
-    ${stat('📚', '전체 단어', total)}
-    ${stat('🧠', '학습 중', Object.keys(S().cards).length)}
+    ${stat('📚', '선택 단어', total)}
+    ${stat('🧠', '학습 중', activeCards.length)}
     ${stat('🏆', '장기 기억 (S>21일)', mastered)}
   </div>
 
@@ -178,6 +320,7 @@ function home() {
         <div style="font-size:12px;color:var(--muted)">${i ? new Date(x.dt).toLocaleDateString('ko-KR', { weekday: 'short' }) : '오늘'}</div></div>`).join('')}
       </div></div>
   </div>`;
+  document.getElementById('btn-pick-wb')?.addEventListener('click', openWordbookPicker);
   document.getElementById('btn-sync').onclick = async () => {
     await syncWords(false);
     if (!hasNativeNaverSync()) home();
@@ -624,7 +767,8 @@ function dayDetail(iso) {
 
 // ---------- Words ----------
 function words() {
-  const all = Object.values(S().words).sort((a, b) => a.order - b.order);
+  const all = store.activeWords().sort((a, b) => a.order - b.order);
+  const wbLabel = getActiveWordbookLabel();
   const render = (q = '') => {
     const rows = all.filter((w) => !q || w.word.toLowerCase().includes(q) || w.meaning?.includes(q)).slice(0, 2000).map((w) => {
       const c = S().cards[w.id];
@@ -637,11 +781,12 @@ function words() {
     document.getElementById('tbody').innerHTML = rows;
     document.querySelectorAll('[data-say]').forEach((b) => (b.onclick = () => speak(b.dataset.say)));
   };
-  $view.innerHTML = `<div class="head"><div><h1>📚 단어장</h1><p class="sub">네이버 단어장 ${all.length}개 · R = 현재 기억 확률(FSRS)</p></div>
-    <div class="row"><input id="q" placeholder="🔍 검색" style="width:220px"/><button class="btn primary" id="btn-naver2">${hasNativeNaverSync() && isNativeNaverLoggedIn() ? '🔄 네이버 실시간 동기화' : '🔐 네이버에서 다시 가져오기'}</button></div></div>
+  $view.innerHTML = `<div class="head"><div><h1>📚 단어장</h1><p class="sub">${wbLabel ? `📗 ${esc(wbLabel)} · ` : ''}${all.length}개 · R = 현재 기억 확률(FSRS)</p></div>
+    <div class="row"><input id="q" placeholder="🔍 검색" style="width:200px"/>${hasNativeWordbookPicker() ? '<button class="btn" id="btn-pick-wb2">📂 단어장 선택</button>' : ''}<button class="btn primary" id="btn-naver2">${hasNativeNaverSync() && isNativeNaverLoggedIn() ? '🔄 실시간 동기화' : '🔐 네이버에서 가져오기'}</button></div></div>
     <div class="glass card" style="overflow:auto"><table><thead><tr><th>단어</th><th>뜻</th><th>상태</th><th>R</th><th>다음 복습</th><th></th></tr></thead><tbody id="tbody"></tbody></table></div>`;
   render();
   document.getElementById('q').oninput = (e) => render(e.target.value.trim().toLowerCase());
+  document.getElementById('btn-pick-wb2')?.addEventListener('click', openWordbookPicker);
   document.getElementById('btn-naver2').onclick = (e) => naverLogin(e.currentTarget);
 }
 
@@ -651,6 +796,7 @@ function settings() {
   const naverNative = hasNativeNaverSync();
   const naverLinked = isNativeNaverLoggedIn();
   const lastSyncTs = naverNative ? Number(window.MemoraNative.getLastNaverSyncAt?.() || 0) : 0;
+  const wbLabel = getActiveWordbookLabel();
   $view.innerHTML = `<div class="head"><div><h1>⚙️ 설정</h1></div></div>
   <div class="grid g2"><div class="glass card">
     <div class="field"><label>하루 새 단어 수</label><input type="number" id="set-daily" min="5" max="100" value="${s.daily}"/></div>
@@ -667,11 +813,12 @@ function settings() {
     ${naverNative ? `<h2>📗 네이버 단어장 실시간 동기화</h2>
     <p class="sub" style="font-size:14px;line-height:1.6;margin-bottom:12px">
       ${naverLinked
-        ? `🟢 <b>실시간 연동 중</b>${lastSyncTs ? ` (마지막 동기화: ${new Date(lastSyncTs).toLocaleString('ko-KR')})` : ''}<br/>앱을 열거나 동기화 버튼을 누르면 네이버 단어장의 새 단어를 자동으로 가져옵니다.`
-        : '⚪ <b>로그인 필요</b><br/>최초 1회 네이버에 로그인하면 기기 내부에만 세션이 안전하게 저장되며, 이후 실시간으로 새 단어를 자동 동기화합니다.'}
+        ? `🟢 <b>실시간 연동 중</b>${lastSyncTs ? ` (마지막 동기화: ${new Date(lastSyncTs).toLocaleString('ko-KR')})` : ''}${wbLabel ? `<br/>선택된 단어장: <b>${esc(wbLabel)}</b>` : ''}<br/>원하는 단어장(expression, tiger rising, IELTS_word 등)을 자유롭게 선택해 동기화할 수 있습니다.`
+        : '⚪ <b>로그인 필요</b><br/>최초 1회 네이버에 로그인하면 내 영어 단어장 목록을 불러와 원하는 단어장을 선택해 실시간 동기화합니다.'}
     </p>
     <div class="row" style="justify-content:flex-start;margin-bottom:20px">
-      <button class="btn primary" id="btn-naver-sync-now">${naverLinked ? '🔄 지금 네이버 동기화' : '🔐 네이버 로그인 연동'}</button>
+      ${hasNativeWordbookPicker() ? '<button class="btn primary" id="btn-naver-pick-wb">📂 동기화할 단어장 선택</button>' : ''}
+      <button class="btn ${hasNativeWordbookPicker() ? '' : 'primary'}" id="btn-naver-sync-now">${naverLinked ? '🔄 지금 동기화' : '🔐 네이버 로그인'}</button>
       ${naverLinked ? '<button class="btn" id="btn-naver-relogin">계정 전환</button><button class="btn" id="btn-naver-logout" style="color:var(--bad)">로그아웃</button>' : ''}
     </div>` : ''}
     <h2>📱 안드로이드 홈 화면 위젯</h2>
@@ -700,12 +847,12 @@ function settings() {
     store.save(); toast('✅ 저장되었습니다');
   };
   $('btn-test-voice').onclick = () => speak('Consistent retrieval practice makes memories last.', { rate: +$('set-rate').value });
+  $('btn-naver-pick-wb')?.addEventListener('click', openWordbookPicker);
   if ($('btn-naver-sync-now')) {
     $('btn-naver-sync-now').onclick = () => {
       s.wbId = $('set-wb').value.trim();
       store.save();
-      toast(naverLinked ? '🔄 네이버 단어장 실시간 동기화 중…' : '🔐 네이버 로그인 창을 엽니다…');
-      window.MemoraNative.syncNaverWordbook(s.wbId || '', true);
+      syncWords(false);
     };
   }
   if ($('btn-naver-relogin')) {
@@ -748,16 +895,32 @@ window.addEventListener('visibilitychange', () => {
 window.addEventListener('memora-native-updated', () => {
   if (store.pullNativeIfNewer()) router();
 });
+window.addEventListener('memora-naver-wordbooks', (e) => {
+  const d = e.detail || {};
+  if (d.ok) {
+    renderWordbookPickerModal({
+      loading: false,
+      wordbooks: d.wordbooks || [],
+      selectedIds: d.selectedWbIds || getSelectedWbIds(),
+    });
+  } else {
+    renderWordbookPickerModal({
+      loading: false,
+      error: d.error || '단어장 목록을 불러오지 못했습니다.',
+    });
+  }
+});
 window.addEventListener('memora-naver-sync', (e) => {
   const d = e.detail || {};
   const pulled = store.pullNativeIfNewer();
   if (pulled || d.ok) router();
   if (d.ok) {
     if (!d.silent || d.added > 0) {
+      const activeCnt = d.activeTotal || d.total;
       toast(
         d.added > 0
-          ? `✅ 네이버 실시간 동기화: 새 단어 +${d.added}개 (전체 ${d.total}개)`
-          : `✅ 네이버 단어장 최신 상태 (전체 ${d.total}개)`
+          ? `✅ 네이버 실시간 동기화: 새 단어 +${d.added}개 (선택 단어장 ${activeCnt}개)`
+          : `✅ 네이버 단어장 최신 상태 (선택 단어장 ${activeCnt}개)`
       );
     }
   } else if (!d.silent) {

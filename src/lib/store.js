@@ -78,6 +78,23 @@ export function importWords(list) {
   return added;
 }
 
+export const DEFAULT_WB_ID = 'b06ed90bdee3585aaa75cb03db86beff';
+
+export function isWordActive(w) {
+  if (!w) return false;
+  const sel = state.settings?.selectedWbIds;
+  if (!Array.isArray(sel) || !sel.length) return true;
+  if (Array.isArray(w.wbIds) && w.wbIds.length) {
+    return w.wbIds.some((id) => sel.includes(id));
+  }
+  const single = w.wbId || DEFAULT_WB_ID;
+  return sel.includes(single);
+}
+
+export function activeWords() {
+  return Object.values(state.words).filter(isWordActive);
+}
+
 export function dayRec(date = today()) {
   return (state.days[date] ||= { newIds: [], learned: [], reviewed: [], done: false });
 }
@@ -87,7 +104,7 @@ export function todaysNew() {
   const d = dayRec();
   const need = state.settings.daily - d.newIds.length;
   if (need > 0) {
-    const fresh = Object.values(state.words)
+    const fresh = activeWords()
       .filter((w) => !state.cards[w.id] && !d.newIds.includes(w.id))
       .sort((a, b) => a.order - b.order)
       .slice(0, need);
@@ -100,7 +117,7 @@ export function todaysNew() {
 /** 복습할 단어: 복습일이 오늘 이전이거나 '몰라요'로 넘긴 단어 (방금 넘긴 단어는 뒤로) */
 export function dueReviews(date = today()) {
   return Object.entries(state.cards)
-    .filter(([, c]) => c.due <= date)
+    .filter(([id, c]) => c.due <= date && isWordActive(state.words[id]))
     .sort(([, a], [, b]) => (a.last || 0) - (b.last || 0))
     .map(([id]) => state.words[id]).filter(Boolean);
 }

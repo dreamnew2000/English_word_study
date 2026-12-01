@@ -161,3 +161,31 @@ code { background: rgba(255,255,255,.1); padding: 2px 8px; border-radius: 6px; f
 .wl-ex { margin-top: 6px; font-size: 13px; color: var(--muted); line-height: 1.5; }
 .wl-ex span { display: block; opacity: .8; }
 .wl-ex mark { background: hsla(258,90%,66%,.3); color: var(--text); border-radius: 3px; padding: 0 2px; }
+
+/* Naver Wordbook Picker Modal */
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 120;
+  background: rgba(5, 7, 18, 0.72); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+  animation: in .2s ease;
+}
+.modal-card {
+  width: 100%; max-width: 480px; max-height: 84vh;
+  background: #141833; border: 1px solid rgba(255,255,255,.14); border-radius: 22px;
+  padding: 20px; display: flex; flex-direction: column; gap: 14px;
+  box-shadow: 0 24px 60px rgba(0,0,0,.55);
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.modal-head h2 { margin: 0; font-size: 19px; }
+.wb-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; max-height: 46vh; padding-right: 2px; }
+.wb-item {
+  display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 14px;
+  background: rgba(255,255,255,.04); border: 1px solid var(--glass-b); cursor: pointer; transition: .18s;
+}
+.wb-item:hover { background: rgba(255,255,255,.08); }
+.wb-item.checked { background: hsla(258,90%,66%,.18); border-color: var(--p1); }
+.wb-item input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--p1); flex-shrink: 0; cursor: pointer; }
+.wb-item .wb-name { flex: 1; font-weight: 600; font-size: 15px; word-break: break-word; }
+.wb-item .wb-cnt { font-size: 12px; color: var(--p2); background: hsla(190,90%,55%,.12); padding: 3px 9px; border-radius: 99px; font-weight: 600; white-space: nowrap; }
+.wb-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.wb-actions .btn { flex: 1 1 0; }

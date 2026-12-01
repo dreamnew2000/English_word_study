@@ -145,6 +145,42 @@ public class MemoraStore {
         return settings != null ? settings.optString("wbId", "") : "";
     }
 
+    public static synchronized List<String> getSelectedWbIds(Context ctx) {
+        return getSelectedWbIdsFromState(loadState(ctx));
+    }
+
+    private static List<String> getSelectedWbIdsFromState(JSONObject state) {
+        List<String> list = new ArrayList<>();
+        if (state == null) return list;
+        JSONObject settings = state.optJSONObject("settings");
+        if (settings == null) return list;
+        JSONArray arr = settings.optJSONArray("selectedWbIds");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String id = arr.optString(i, "").trim();
+                if (!id.isEmpty() && !list.contains(id)) list.add(id);
+            }
+        }
+        return list;
+    }
+
+    private static boolean isWordInSelectedWordbooks(JSONObject w, List<String> selectedWbIds) {
+        if (w == null) return false;
+        if (selectedWbIds == null || selectedWbIds.isEmpty()) return true;
+        JSONArray wbIds = w.optJSONArray("wbIds");
+        if (wbIds != null && wbIds.length() > 0) {
+            for (int i = 0; i < wbIds.length(); i++) {
+                String id = wbIds.optString(i, "");
+                if (selectedWbIds.contains(id)) return true;
+            }
+            return false;
+        }
+        String single = w.optString("wbId", "");
+        if (!single.isEmpty()) return selectedWbIds.contains(single);
+        // Legacy bootstrapped words without wbIds belong to DEFAULT_WB_ID
+        return selectedWbIds.contains(NaverSyncHelper.DEFAULT_WB_ID);
+    }
+
     public static synchronized java.util.Set<String> getExistingWordSet(Context ctx) {
         java.util.Set<String> set = new java.util.HashSet<>();
         JSONObject st = loadState(ctx);
@@ -163,16 +199,33 @@ public class MemoraStore {
     /**
      * Merges freshly fetched Naver Wordbook items into local MemoraStore.
      * - Existing words keep their id, order, and all FSRS/calendar study history.
+     * - Tags words with their wbIds so switching selected wordbooks filters cleanly without losing history.
      * - Brand-new words are placed at the front (smaller order) so they appear immediately
      *   at the top of the word list and are prioritized in upcoming daily new words.
-     * @return int[]{ added, updated, total }
+     * @return int[]{ added, updated, total, activeTotal }
      */
-    public static synchronized int[] mergeNaverWords(Context ctx, List<JSONObject> incoming) {
+    public static synchronized int[] mergeNaverWords(Context ctx, List<JSONObject> incoming, List<String> syncedWbIds) {
         JSONObject state = loadState(ctx);
         JSONObject wordsObj = state.optJSONObject("words");
         if (wordsObj == null) {
             wordsObj = new JSONObject();
             try { state.put("words", wordsObj); } catch (Exception ignored) {}
+        }
+
+        // Save selectedWbIds into settings
+        JSONObject settings = state.optJSONObject("settings");
+        boolean selectionChanged = false;
+        if (settings != null && syncedWbIds != null && !syncedWbIds.isEmpty()) {
+            List<String> prevSel = getSelectedWbIdsFromState(state);
+            if (prevSel.size() != syncedWbIds.size() || !prevSel.containsAll(syncedWbIds)) {
+                selectionChanged = true;
+            }
+            JSONArray selArr = new JSONArray();
+            for (String id : syncedWbIds) selArr.put(id);
+            try {
+                settings.put("selectedWbIds", selArr);
+                settings.put("wbId", syncedWbIds.get(0));
+            } catch (Exception ignored) {}
         }
 
         java.util.HashMap<String, JSONObject> existingByWord = new java.util.HashMap<>();
@@ -203,6 +256,24 @@ public class MemoraStore {
             if (ex != null) {
                 boolean changed = false;
                 try {
+                    JSONArray incWbIds = item.optJSONArray("wbIds");
+                    if (incWbIds != null && incWbIds.length() > 0) {
+                        JSONArray exWbIds = ex.optJSONArray("wbIds");
+                        if (exWbIds == null) {
+                            exWbIds = new JSONArray();
+                            String legacyWb = ex.optString("wbId", "");
+                            if (!legacyWb.isEmpty()) exWbIds.put(legacyWb);
+                            else exWbIds.put(NaverSyncHelper.DEFAULT_WB_ID);
+                            ex.put("wbIds", exWbIds);
+                        }
+                        for (int j = 0; j < incWbIds.length(); j++) {
+                            String wid = incWbIds.optString(j, "");
+                            if (!wid.isEmpty() && !jsonArrayContains(exWbIds, wid)) {
+                                exWbIds.put(wid);
+                                changed = true;
+                            }
+                        }
+                    }
                     JSONArray newEx = item.optJSONArray("examples");
                     JSONArray oldEx = ex.optJSONArray("examples");
                     if (newEx != null && newEx.length() > 0 && (oldEx == null || oldEx.length() == 0)) {
@@ -253,20 +324,52 @@ public class MemoraStore {
                 w.put("meaning", item.optString("meaning", ""));
                 JSONArray ex = item.optJSONArray("examples");
                 if (ex != null) w.put("examples", ex);
+                JSONArray incWbIds = item.optJSONArray("wbIds");
+                if (incWbIds != null && incWbIds.length() > 0) w.put("wbIds", incWbIds);
                 w.put("order", nextOrder++);
                 wordsObj.put(id, w);
                 added++;
             } catch (Exception ignored) {}
         }
 
-        if (added > 0 || updated > 0) {
-            String today = todayIso();
+        List<String> activeSel = getSelectedWbIdsFromState(state);
+        String today = todayIso();
+
+        // If user switched wordbooks, replace unlearned slots in today's newIds with words from the newly selected wordbooks
+        if (selectionChanged && !activeSel.isEmpty()) {
+            JSONObject d = getDayRec(state, today);
+            JSONArray oldNewIds = d.optJSONArray("newIds");
+            JSONArray learned = d.optJSONArray("learned");
+            JSONArray filteredNewIds = new JSONArray();
+            if (oldNewIds != null) {
+                for (int i = 0; i < oldNewIds.length(); i++) {
+                    String wid = oldNewIds.optString(i);
+                    JSONObject w = wordsObj.optJSONObject(wid);
+                    if (jsonArrayContains(learned, wid) || isWordInSelectedWordbooks(w, activeSel)) {
+                        filteredNewIds.put(wid);
+                    }
+                }
+            }
+            try { d.put("newIds", filteredNewIds); } catch (Exception ignored) {}
+            // Reset widget pointer so widget immediately displays the newly selected wordbook
+            prefs(ctx).edit().remove(KEY_CUR_ID).putBoolean(KEY_REVEALED, false).apply();
+        }
+
+        if (added > 0 || updated > 0 || selectionChanged) {
             ensureTodaysNew(state, today);
             updateDayDone(state, today);
             saveStateInternal(ctx, state);
         }
 
-        return new int[]{ added, updated, wordsObj.length() };
+        int activeCount = 0;
+        Iterator<String> allKeys = wordsObj.keys();
+        while (allKeys.hasNext()) {
+            if (isWordInSelectedWordbooks(wordsObj.optJSONObject(allKeys.next()), activeSel)) {
+                activeCount++;
+            }
+        }
+
+        return new int[]{ added, updated, wordsObj.length(), activeCount };
     }
 
     private static JSONObject createDefaultState() {
@@ -405,6 +508,7 @@ public class MemoraStore {
         int need = daily - newIds.length();
         JSONObject words = state.optJSONObject("words");
         JSONObject cards = state.optJSONObject("cards");
+        List<String> selectedWbIds = getSelectedWbIdsFromState(state);
 
         if (need > 0 && words != null) {
             List<JSONObject> fresh = new ArrayList<>();
@@ -414,7 +518,7 @@ public class MemoraStore {
                 if (cards != null && cards.has(id)) continue;
                 if (jsonArrayContains(newIds, id)) continue;
                 JSONObject w = words.optJSONObject(id);
-                if (w != null) fresh.add(w);
+                if (w != null && isWordInSelectedWordbooks(w, selectedWbIds)) fresh.add(w);
             }
             Collections.sort(fresh, new Comparator<JSONObject>() {
                 @Override
@@ -435,11 +539,9 @@ public class MemoraStore {
     }
 
     private static List<String> getDueReviewIds(JSONObject state, String today) {
-        JSONObject d = getDayRec(state, today);
-        JSONArray learned = d.optJSONArray("learned");
-        JSONArray reviewed = d.optJSONArray("reviewed");
         JSONObject cards = state.optJSONObject("cards");
         JSONObject words = state.optJSONObject("words");
+        List<String> selectedWbIds = getSelectedWbIdsFromState(state);
         List<String> due = new ArrayList<>();
         if (cards == null || words == null) return due;
 
@@ -447,6 +549,8 @@ public class MemoraStore {
         while (keys.hasNext()) {
             String id = keys.next();
             if (!words.has(id)) continue;
+            JSONObject w = words.optJSONObject(id);
+            if (!isWordInSelectedWordbooks(w, selectedWbIds)) continue;
             JSONObject c = cards.optJSONObject(id);
             if (c == null) continue;
             String dueIso = c.optString("due", "9999-99-99");
@@ -561,10 +665,16 @@ public class MemoraStore {
 
         String kind = "new";
         if (queue.isEmpty()) {
-            // Goal done or all queues empty: fallback to learned cards sorted by lowest R, or all words
+            // Goal done or all queues empty: fallback to active wordbook words
+            List<String> selectedWbIds = getSelectedWbIdsFromState(state);
             if (words != null) {
                 Iterator<String> keys = words.keys();
-                while (keys.hasNext()) queue.add(keys.next());
+                while (keys.hasNext()) {
+                    String wid = keys.next();
+                    if (isWordInSelectedWordbooks(words.optJSONObject(wid), selectedWbIds)) {
+                        queue.add(wid);
+                    }
+                }
             }
             kind = "extra";
         }
@@ -658,9 +768,15 @@ public class MemoraStore {
         List<String> queue = buildQueue(dueIds, unlearnedNew, state.optJSONObject("cards"));
         if (queue.isEmpty()) {
             JSONObject words = state.optJSONObject("words");
+            List<String> selectedWbIds = getSelectedWbIdsFromState(state);
             if (words != null) {
                 Iterator<String> keys = words.keys();
-                while (keys.hasNext()) queue.add(keys.next());
+                while (keys.hasNext()) {
+                    String wid = keys.next();
+                    if (isWordInSelectedWordbooks(words.optJSONObject(wid), selectedWbIds)) {
+                        queue.add(wid);
+                    }
+                }
             }
         }
         if (queue.isEmpty()) return;

@@ -27,14 +27,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Direct real-time Naver Wordbook synchronization on Android.
- * Uses cookies stored by NaverLoginActivity in Android's CookieManager to query
- * Naver's wordbook API directly from the device, enrich missing examples, and merge into MemoraStore.
+ * Supports listing all of the user's Naver English wordbooks and syncing one or multiple selected wordbooks.
  */
 public class NaverSyncHelper {
     public static final String DEFAULT_WB_ID = "b06ed90bdee3585aaa75cb03db86beff";
 
     private static final String PREFS = "memora_naver_sync_prefs";
     private static final String KEY_LAST_SYNC_AT = "last_sync_at";
+    private static final String KEY_WORDBOOKS_CACHE = "wordbooks_cache_json";
     private static final long AUTO_SYNC_RESUME_MS = 5L * 60L * 1000L;   // 5 minutes
     private static final long AUTO_SYNC_WIDGET_MS = 30L * 60L * 1000L;  // 30 minutes
     private static final int MAX_ENRICH_PER_SYNC = 25;
@@ -51,6 +51,7 @@ public class NaverSyncHelper {
         public int added = 0;
         public int updated = 0;
         public int total = 0;
+        public int activeTotal = 0;
         public long syncedAt = 0L;
         public String error = "";
 
@@ -62,6 +63,7 @@ public class NaverSyncHelper {
                 o.put("added", added);
                 o.put("updated", updated);
                 o.put("total", total);
+                o.put("activeTotal", activeTotal);
                 o.put("syncedAt", syncedAt);
                 o.put("error", error != null ? error : "");
                 o.put("silent", silent);
@@ -70,8 +72,35 @@ public class NaverSyncHelper {
         }
     }
 
+    public static class WordbookListResult {
+        public boolean ok = false;
+        public boolean needLogin = false;
+        public JSONArray wordbooks = new JSONArray();
+        public String error = "";
+
+        public JSONObject toJson(List<String> selectedWbIds) {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("ok", ok);
+                o.put("needLogin", needLogin);
+                o.put("wordbooks", wordbooks != null ? wordbooks : new JSONArray());
+                JSONArray sel = new JSONArray();
+                if (selectedWbIds != null) {
+                    for (String id : selectedWbIds) sel.put(id);
+                }
+                o.put("selectedWbIds", sel);
+                o.put("error", error != null ? error : "");
+            } catch (Exception ignored) {}
+            return o;
+        }
+    }
+
     public interface Callback {
         void onComplete(SyncResult result);
+    }
+
+    public interface WordbookListCallback {
+        void onComplete(WordbookListResult result);
     }
 
     private static SharedPreferences prefs(Context ctx) {
@@ -84,6 +113,14 @@ public class NaverSyncHelper {
 
     private static void setLastSyncAt(Context ctx, long ts) {
         prefs(ctx).edit().putLong(KEY_LAST_SYNC_AT, ts).apply();
+    }
+
+    public static String getCachedWordbooksJson(Context ctx) {
+        return prefs(ctx).getString(KEY_WORDBOOKS_CACHE, "[]");
+    }
+
+    private static void setCachedWordbooks(Context ctx, JSONArray arr) {
+        prefs(ctx).edit().putString(KEY_WORDBOOKS_CACHE, arr != null ? arr.toString() : "[]").apply();
     }
 
     public static String getCookieHeader() {
@@ -159,6 +196,10 @@ public class NaverSyncHelper {
         if (requestedWbId != null && !requestedWbId.trim().isEmpty()) {
             return requestedWbId.trim();
         }
+        List<String> sel = MemoraStore.getSelectedWbIds(ctx);
+        if (!sel.isEmpty()) {
+            return sel.get(0);
+        }
         String cfg = MemoraStore.getConfiguredWbId(ctx);
         if (cfg != null && !cfg.trim().isEmpty()) {
             return cfg.trim();
@@ -166,20 +207,40 @@ public class NaverSyncHelper {
         return DEFAULT_WB_ID;
     }
 
-    public static void syncAsync(Context ctx, String requestedWbId, Callback cb) {
+    public static List<String> resolveWbIds(Context ctx, List<String> requestedWbIds) {
+        List<String> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        if (requestedWbIds != null) {
+            for (String id : requestedWbIds) {
+                if (id != null && !id.trim().isEmpty() && seen.add(id.trim())) {
+                    out.add(id.trim());
+                }
+            }
+        }
+        if (!out.isEmpty()) return out;
+
+        List<String> saved = MemoraStore.getSelectedWbIds(ctx);
+        for (String id : saved) {
+            if (id != null && !id.trim().isEmpty() && seen.add(id.trim())) {
+                out.add(id.trim());
+            }
+        }
+        if (!out.isEmpty()) return out;
+
+        out.add(resolveWbId(ctx, ""));
+        return out;
+    }
+
+    public static void fetchWordbooksAsync(Context ctx, WordbookListCallback cb) {
         final Context appCtx = ctx.getApplicationContext();
         EXECUTOR.execute(() -> {
-            SyncResult r = syncBlocking(appCtx, requestedWbId);
+            WordbookListResult r = fetchWordbooksBlocking(appCtx);
             if (cb != null) cb.onComplete(r);
         });
     }
 
-    public static SyncResult syncBlocking(Context ctx, String requestedWbId) {
-        SyncResult res = new SyncResult();
-        if (!SYNCING.compareAndSet(false, true)) {
-            res.error = "이미 동기화가 진행 중입니다.";
-            return res;
-        }
+    public static WordbookListResult fetchWordbooksBlocking(Context ctx) {
+        WordbookListResult res = new WordbookListResult();
         try {
             String cookie = getCookieHeader();
             if (!hasLoginCookie()) {
@@ -188,23 +249,20 @@ public class NaverSyncHelper {
                 return res;
             }
 
-            String wbId = resolveWbId(ctx, requestedWbId);
-            List<JSONObject> fetched = new ArrayList<>();
-            Set<String> seen = new HashSet<>();
+            JSONArray allBooks = new JSONArray();
+            Set<String> seenIds = new HashSet<>();
 
-            for (int page = 1; page <= 200; page++) {
-                String apiUrl = "https://learn.dict.naver.com/gateway-api/enkodict/mywordbook/word/list/search"
-                    + "?wbId=" + URLEncoder.encode(wbId, "UTF-8")
-                    + "&qt=0&st=0&page=" + page + "&page_size=100&domain=naver";
-
-                HttpResponse hr = httpGet(apiUrl, cookie, "https://learn.dict.naver.com/wordbook/enkodict/");
+            for (int page = 1; page <= 10; page++) {
+                String url = "https://learn.dict.naver.com/gateway-api/enkodict/mywordbook/wordbook/list.dict"
+                    + "?page=" + page + "&page_size=100&st=0&isRevision=true";
+                HttpResponse hr = httpGet(url, cookie, "https://learn.dict.naver.com/wordbook/enkodict/");
                 if (hr.status == 401 || hr.status == 403) {
                     res.needLogin = true;
                     res.error = "네이버 로그인 세션이 만료되었습니다. 다시 로그인해 주세요.";
                     return res;
                 }
                 if (hr.status != 200) {
-                    res.error = "네이버 서버 응답 오류 (HTTP " + hr.status + ")";
+                    res.error = "단어장 목록 조회 실패 (HTTP " + hr.status + ")";
                     return res;
                 }
 
@@ -218,40 +276,59 @@ public class NaverSyncHelper {
                 JSONObject json = new JSONObject(trimmed);
                 JSONObject meta = json.optJSONObject("meta");
                 if (meta != null && meta.optInt("status", 1) != 1) {
-                    String msg = meta.optString("message", "");
-                    if (msg.toLowerCase(Locale.US).contains("login")
-                        || msg.toLowerCase(Locale.US).contains("auth")
-                        || meta.optInt("status", 0) == 401) {
-                        res.needLogin = true;
-                        res.error = "네이버 로그인 세션이 만료되었습니다.";
-                    } else {
-                        res.error = "네이버 단어장 오류: " + (msg.isEmpty() ? "wbId 확인 필요" : msg);
-                    }
+                    res.needLogin = true;
+                    res.error = "네이버 로그인 세션이 만료되었습니다.";
                     return res;
                 }
 
                 JSONObject data = json.optJSONObject("data");
                 if (data == null) {
                     res.needLogin = true;
-                    res.error = "네이버 단어장 데이터를 불러올 수 없습니다. 다시 로그인해 주세요.";
+                    res.error = "단어장 목록을 불러올 수 없습니다.";
                     return res;
                 }
 
                 JSONArray items = data.optJSONArray("m_items");
                 if (items == null) items = data.optJSONArray("items");
-                if (items == null || items.length() == 0) {
-                    break;
-                }
+                if (items == null || items.length() == 0) break;
 
                 for (int i = 0; i < items.length(); i++) {
-                    JSONObject item = items.optJSONObject(i);
-                    if (item == null) continue;
-                    JSONObject parsed = parseNaverItem(item);
-                    if (parsed == null) continue;
-                    String key = parsed.optString("word", "").toLowerCase(Locale.US);
-                    if (!key.isEmpty() && seen.add(key)) {
-                        fetched.add(parsed);
+                    JSONObject it = items.optJSONObject(i);
+                    if (it == null) continue;
+                    String id = it.optString("id", "").trim();
+                    if (id.isEmpty() || !seenIds.add(id)) continue;
+
+                    boolean isDefault = it.optBoolean("default", false);
+                    int wbType = it.optInt("wordbookType", 0);
+                    String name = stripHtml(it.optString("name", ""));
+                    if (isDefault) {
+                        name = "내가 찾은 단어";
+                    } else if (wbType == 3) {
+                        name = "즐겨찾는 단어";
+                    } else if (wbType == 4) {
+                        name = "핵심단어(초급)";
+                    } else if (wbType == 5) {
+                        name = "핵심단어(중급)";
+                    } else if (name.isEmpty()) {
+                        name = "단어장";
                     }
+
+                    int count = -1;
+                    String[] countKeys = { "wordCount", "word_count", "wordCnt", "count", "itemCount", "totalCount", "m_count" };
+                    for (String ck : countKeys) {
+                        if (it.has(ck) && !it.isNull(ck)) {
+                            count = it.optInt(ck, -1);
+                            if (count >= 0) break;
+                        }
+                    }
+
+                    JSONObject wb = new JSONObject();
+                    wb.put("id", id);
+                    wb.put("name", name);
+                    wb.put("count", count);
+                    wb.put("isDefault", isDefault);
+                    wb.put("wordbookType", wbType);
+                    allBooks.put(wb);
                 }
 
                 int totalPages = data.optInt("m_total_pages", 0);
@@ -259,6 +336,141 @@ public class NaverSyncHelper {
                     break;
                 }
             }
+
+            setCachedWordbooks(ctx, allBooks);
+            res.ok = true;
+            res.wordbooks = allBooks;
+            return res;
+        } catch (Exception e) {
+            res.error = "단어장 목록 불러오기 실패: " + (e.getMessage() != null ? e.getMessage() : "네트워크 오류");
+            return res;
+        }
+    }
+
+    public static void syncAsync(Context ctx, String requestedWbId, Callback cb) {
+        List<String> list = new ArrayList<>();
+        if (requestedWbId != null && !requestedWbId.trim().isEmpty()) {
+            list.add(requestedWbId.trim());
+        }
+        syncMultipleAsync(ctx, list, cb);
+    }
+
+    public static void syncMultipleAsync(Context ctx, List<String> requestedWbIds, Callback cb) {
+        final Context appCtx = ctx.getApplicationContext();
+        final List<String> copy = requestedWbIds != null ? new ArrayList<>(requestedWbIds) : new ArrayList<>();
+        EXECUTOR.execute(() -> {
+            SyncResult r = syncMultipleBlocking(appCtx, copy);
+            if (cb != null) cb.onComplete(r);
+        });
+    }
+
+    public static SyncResult syncMultipleBlocking(Context ctx, List<String> requestedWbIds) {
+        SyncResult res = new SyncResult();
+        if (!SYNCING.compareAndSet(false, true)) {
+            res.error = "이미 동기화가 진행 중입니다.";
+            return res;
+        }
+        try {
+            String cookie = getCookieHeader();
+            if (!hasLoginCookie()) {
+                res.needLogin = true;
+                res.error = "네이버 로그인이 필요합니다.";
+                return res;
+            }
+
+            List<String> wbIds = resolveWbIds(ctx, requestedWbIds);
+            // Keep wordbook list cache fresh if empty
+            if ("[]".equals(getCachedWordbooksJson(ctx))) {
+                fetchWordbooksBlocking(ctx);
+            }
+
+            Map<String, JSONObject> fetchedByKey = new LinkedHashMap<>();
+
+            for (String wbId : wbIds) {
+                for (int page = 1; page <= 200; page++) {
+                    String apiUrl = "https://learn.dict.naver.com/gateway-api/enkodict/mywordbook/word/list/search"
+                        + "?wbId=" + URLEncoder.encode(wbId, "UTF-8")
+                        + "&qt=0&st=0&page=" + page + "&page_size=100&domain=naver";
+
+                    HttpResponse hr = httpGet(apiUrl, cookie, "https://learn.dict.naver.com/wordbook/enkodict/");
+                    if (hr.status == 401 || hr.status == 403) {
+                        res.needLogin = true;
+                        res.error = "네이버 로그인 세션이 만료되었습니다. 다시 로그인해 주세요.";
+                        return res;
+                    }
+                    if (hr.status != 200) {
+                        res.error = "네이버 서버 응답 오류 (HTTP " + hr.status + ")";
+                        return res;
+                    }
+
+                    String trimmed = hr.body != null ? hr.body.trim() : "";
+                    if (!trimmed.startsWith("{")) {
+                        res.needLogin = true;
+                        res.error = "네이버 로그인이 필요합니다.";
+                        return res;
+                    }
+
+                    JSONObject json = new JSONObject(trimmed);
+                    JSONObject meta = json.optJSONObject("meta");
+                    if (meta != null && meta.optInt("status", 1) != 1) {
+                        String msg = meta.optString("message", "");
+                        if (msg.toLowerCase(Locale.US).contains("login")
+                            || msg.toLowerCase(Locale.US).contains("auth")
+                            || meta.optInt("status", 0) == 401) {
+                            res.needLogin = true;
+                            res.error = "네이버 로그인 세션이 만료되었습니다.";
+                            return res;
+                        }
+                        // Skip single invalid/deleted wordbook if multiple were selected
+                        if (wbIds.size() > 1) break;
+                        res.error = "네이버 단어장 오류: " + (msg.isEmpty() ? "wbId 확인 필요" : msg);
+                        return res;
+                    }
+
+                    JSONObject data = json.optJSONObject("data");
+                    if (data == null) {
+                        if (wbIds.size() > 1) break;
+                        res.needLogin = true;
+                        res.error = "네이버 단어장 데이터를 불러올 수 없습니다. 다시 로그인해 주세요.";
+                        return res;
+                    }
+
+                    JSONArray items = data.optJSONArray("m_items");
+                    if (items == null) items = data.optJSONArray("items");
+                    if (items == null || items.length() == 0) {
+                        break;
+                    }
+
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject item = items.optJSONObject(i);
+                        if (item == null) continue;
+                        JSONObject parsed = parseNaverItem(item, wbId);
+                        if (parsed == null) continue;
+                        String key = parsed.optString("word", "").toLowerCase(Locale.US);
+                        if (key.isEmpty()) continue;
+
+                        JSONObject existing = fetchedByKey.get(key);
+                        if (existing == null) {
+                            fetchedByKey.put(key, parsed);
+                        } else {
+                            // Word exists in multiple selected wordbooks: record all wbIds
+                            JSONArray arr = existing.optJSONArray("wbIds");
+                            if (arr == null) {
+                                arr = new JSONArray();
+                                existing.put("wbIds", arr);
+                            }
+                            if (!jsonArrayHas(arr, wbId)) arr.put(wbId);
+                        }
+                    }
+
+                    int totalPages = data.optInt("m_total_pages", 0);
+                    if (items.length() < 100 || (totalPages > 0 && page >= totalPages)) {
+                        break;
+                    }
+                }
+            }
+
+            List<JSONObject> fetched = new ArrayList<>(fetchedByKey.values());
 
             // Enrich missing examples only for genuinely new words (fast & bounded)
             Set<String> existingWords = MemoraStore.getExistingWordSet(ctx);
@@ -275,7 +487,7 @@ public class NaverSyncHelper {
                 } catch (Exception ignored) {}
             }
 
-            int[] stats = MemoraStore.mergeNaverWords(ctx, fetched);
+            int[] stats = MemoraStore.mergeNaverWords(ctx, fetched, wbIds);
             long now = System.currentTimeMillis();
             setLastSyncAt(ctx, now);
 
@@ -283,6 +495,7 @@ public class NaverSyncHelper {
             res.added = stats[0];
             res.updated = stats[1];
             res.total = stats[2];
+            res.activeTotal = stats[3];
             res.syncedAt = now;
 
             MemoraWidgetProvider.updateAllWidgets(ctx);
@@ -295,7 +508,15 @@ public class NaverSyncHelper {
         }
     }
 
-    private static JSONObject parseNaverItem(JSONObject item) {
+    private static boolean jsonArrayHas(JSONArray arr, String val) {
+        if (arr == null || val == null) return false;
+        for (int i = 0; i < arr.length(); i++) {
+            if (val.equals(arr.optString(i))) return true;
+        }
+        return false;
+    }
+
+    private static JSONObject parseNaverItem(JSONObject item, String wbId) {
         try {
             Object rawContent = item.opt("content");
             JSONObject c;
@@ -381,6 +602,9 @@ public class NaverSyncHelper {
             String rawId = item.optString("id", "");
             if (rawId.isEmpty()) rawId = c.optString("entryId", word);
 
+            JSONArray wbIdsArr = new JSONArray();
+            if (wbId != null && !wbId.isEmpty()) wbIdsArr.put(wbId);
+
             JSONObject out = new JSONObject();
             out.put("id", rawId);
             out.put("word", word);
@@ -388,6 +612,7 @@ public class NaverSyncHelper {
             out.put("part", part);
             out.put("meaning", meaningSb.toString());
             out.put("examples", examples);
+            out.put("wbIds", wbIdsArr);
             return out;
         } catch (Exception e) {
             return null;
