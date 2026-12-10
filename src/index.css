@@ -189,3 +189,74 @@ code { background: rgba(255,255,255,.1); padding: 2px 8px; border-radius: 6px; f
 .wb-item .wb-cnt { font-size: 12px; color: var(--p2); background: hsla(190,90%,55%,.12); padding: 3px 9px; border-radius: 99px; font-weight: 600; white-space: nowrap; }
 .wb-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .wb-actions .btn { flex: 1 1 0; }
+
+/* Word Image Memorization Card */
+.word-img-card {
+  border-radius: 16px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, .04);
+  border: 1px solid var(--glass-b);
+  display: flex;
+  flex-direction: column;
+}
+.word-img-wrap {
+  width: 100%;
+  max-height: 280px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, .25);
+  overflow: hidden;
+}
+.word-img-wrap img {
+  width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+  display: block;
+}
+.word-img-skeleton {
+  height: 180px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 14px;
+  background: linear-gradient(90deg, rgba(255,255,255,.03), rgba(255,255,255,.09), rgba(255,255,255,.03));
+  background-size: 200% 100%;
+  animation: sh 1.4s infinite;
+}
+.word-img-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--glass-b);
+  flex-wrap: wrap;
+}
+.word-img-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--p2);
+}
+.word-img-badge.ai { color: var(--p1); }
+.word-img-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.btn-mini {
+  padding: 4px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, .08);
+  border: 1px solid var(--glass-b);
+  transition: .18s;
+}
+.btn-mini:hover { background: rgba(255, 255, 255, .16); }
+.word-img-empty {
+  padding: 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
