@@ -15,7 +15,7 @@ const defaults = () => ({
   cards: {},        // id -> {S, D, last, reps, lapses, due, interval}
   days: {},         // date -> {newIds:[], learned:[], reviewed:[], done:false}
   ai: {},           // word -> AI content cache
-  settings: { daily: 20, retention: 0.9, apiKey: '', voice: '', rate: 0.95 },
+  settings: { daily: 20, retention: 0.9, apiKey: '', imageMode: 'auto', searchCx: '', visualQuiz: true, voice: '', rate: 0.95 },
 });
 
 let state = load();
@@ -32,7 +32,8 @@ function load() {
       }
     }
   } catch { /* ignore native bridge errors */ }
-  return { ...defaults(), ...local };
+  const d = defaults();
+  return { ...d, ...local, settings: { ...d.settings, ...(local.settings || {}) } };
 }
 export function pullNativeIfNewer() {
   try {

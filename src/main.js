@@ -1,7 +1,8 @@
 import './index.css';
 import * as store from './lib/store.js';
 import { S, today, addDays } from './lib/store.js';
-import { wordInsight, feedback, hasKey } from './lib/ai.js';
+import { wordInsight, feedback, hasKey, getWordImage, testApiKey } from './lib/ai.js';
+import { getCachedImage, clearImageCache } from './lib/imageCache.js';
 import { speak, stopSpeak, listVoices } from './lib/tts.js';
 import { retrievability } from './lib/fsrs.js';
 
@@ -398,15 +399,72 @@ function naverExamplesHTML(w) {
 function bindNaverSay(el, w) {
   el.querySelectorAll('[data-nsay]').forEach((b) => (b.onclick = () => speak(w.examples[b.dataset.nsay].en)));
 }
+async function renderWordImage(slot, w, insight, opts = {}) {
+  if (!slot || !slot.isConnected) return;
+  const mode = S().settings.imageMode || 'auto';
+  if (mode === 'off' && !opts.modeOverride) {
+    slot.innerHTML = '';
+    return;
+  }
+  slot.innerHTML = `<div class="word-img-card"><div class="word-img-skeleton"><span>🖼 단어 이미지 불러오는 중...</span></div></div>`;
+  const res = await getWordImage(w, insight, opts);
+  if (!slot.isConnected) return;
+
+  if (res?.src) {
+    const isAi = res.source === 'ai';
+    slot.innerHTML = `
+      <div class="word-img-card">
+        <div class="word-img-wrap">
+          <img src="${esc(res.src)}" alt="${esc(w.word)}" loading="lazy" />
+        </div>
+        <div class="word-img-bar">
+          <span class="word-img-badge ${isAi ? 'ai' : 'search'}">${isAi ? '🎨 AI 생성' : '🔍 이미지 검색'}${res.credit ? ` · ${esc(res.credit)}` : ''}</span>
+          <div class="word-img-actions">
+            ${hasKey() ? `<button class="btn-mini" data-img-act="generate" title="AI로 새 이미지 생성">🎨 AI 생성</button>` : ''}
+            <button class="btn-mini" data-img-act="search" title="웹 이미지로 검색">🔍 검색</button>
+            <button class="btn-mini" data-img-act="refresh" title="다시 불러오기">🔄</button>
+          </div>
+        </div>
+      </div>`;
+    const imgEl = slot.querySelector('img');
+    if (imgEl) {
+      imgEl.onerror = () => {
+        slot.querySelector('.word-img-wrap').innerHTML = '<div class="word-img-empty">이미지를 불러올 수 없습니다. 다른 이미지로 검색해 보세요.</div>';
+      };
+    }
+  } else {
+    slot.innerHTML = `
+      <div class="word-img-card">
+        <div class="word-img-empty">
+          ${res?.error ? `⚠️ ${esc(res.error)}` : '연상 이미지를 찾지 못했습니다.'}
+          <div class="row" style="margin-top:8px">
+            ${hasKey() ? `<button class="btn-mini" data-img-act="generate">🎨 AI 이미지 생성</button>` : ''}
+            <button class="btn-mini" data-img-act="search">🔍 이미지 검색</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  slot.querySelectorAll('[data-img-act]').forEach((btn) => {
+    btn.onclick = () => {
+      const act = btn.dataset.imgAct;
+      if (act === 'generate') renderWordImage(slot, w, insight, { forceRefresh: true, modeOverride: 'generate' });
+      else if (act === 'search') renderWordImage(slot, w, insight, { forceRefresh: true, modeOverride: 'search' });
+      else renderWordImage(slot, w, insight, { forceRefresh: true });
+    };
+  });
+}
+
 async function renderInsight(el, w) {
   const naver = naverExamplesHTML(w);
-  el.innerHTML = naver + '<div id="ai-box"><div class="skeleton"></div><div class="skeleton" style="width:80%"></div></div>';
+  const imgEnabled = (S().settings.imageMode || 'auto') !== 'off';
+  el.innerHTML = (imgEnabled ? '<div id="word-img-slot"></div>' : '') + naver + '<div id="ai-box"><div class="skeleton"></div><div class="skeleton" style="width:80%"></div></div>';
   bindNaverSay(el, w);
   const ai = await wordInsight(w);
   if (!el.isConnected) return;
   // 네이버 예문이 있으면 사전 대체 예문은 생략, AI 예문은 함께 표시
   const showAiEx = ai.examples?.length && (ai.source === 'ai' || !w.examples?.length);
-  el.innerHTML = naver + `
+  el.innerHTML = (imgEnabled ? '<div id="word-img-slot"></div>' : '') + naver + `
     ${showAiEx ? `<div><div class="tag">${ai.source === 'ai' ? '🤖 AI 예문 · 연어 청크' : '📖 사전 예문'}</div>
       ${ai.examples.map((e, i) => `<div class="ex"><button class="icon-btn" data-say="${i}" title="원어민 음성">🔊</button>
         <div><div class="en">${highlight(e.en, w)}</div>${e.ko ? `<div class="ko">${esc(e.ko)}</div>` : ''}</div></div>`).join('')}</div>` : ''}
@@ -418,6 +476,9 @@ async function renderInsight(el, w) {
   bindNaverSay(el, w);
   el.querySelectorAll('[data-say]').forEach((b) => (b.onclick = () => speak(ai.examples[b.dataset.say].en)));
   if (ai.audio) w._audio = ai.audio;
+  if (imgEnabled) {
+    renderWordImage(el.querySelector('#word-img-slot'), w, ai);
+  }
 }
 
 // ---------- Learn (새 단어 학습: 뜻·단어장 예문 확인 후 ✓ 체크 또는 🔁 복습으로 넘기기) ----------
@@ -588,10 +649,18 @@ function reviewSummary({ known, unknown }) {
 }
 
 /** 공통 인출 퀴즈: 뜻을 떠올린 뒤 확인 → ✓ 외웠어요 / ✗ 몰라요(복습 목록으로) */
-function quiz(queue, kind, onFinish, title) {
+async function quiz(queue, kind, onFinish, title) {
   const total = queue.length;
   let curIdx = 0;
   const history = {};
+  const visualEnabled = (S().settings.imageMode || 'auto') !== 'off' && S().settings.visualQuiz !== false;
+  const cachedImgs = new Map();
+  if (visualEnabled) {
+    await Promise.all(queue.map(async (w) => {
+      const img = await getCachedImage(w.word);
+      if (img?.src) cachedImgs.set(w.word.toLowerCase(), img);
+    }));
+  }
 
   const renderCard = (dir = '') => {
     if (curIdx < 0) curIdx = 0;
@@ -605,12 +674,21 @@ function quiz(queue, kind, onFinish, title) {
 
     const w = queue[curIdx];
     const card = S().cards[w.id];
-    const mode = kind === 'review' && card?.reps >= 2 && Math.random() < 0.3 ? 'spell' : 'recall';
+    const cachedImg = cachedImgs.get(w.word.toLowerCase());
+    let mode = 'recall';
+    if (kind === 'review' && card?.reps >= 2 && Math.random() < 0.25) mode = 'spell';
+    else if (kind === 'review' && cachedImg && Math.random() < 0.35) mode = 'visual';
     let revealed = !!history[w.id];
     const slideClass = dir === 'left' ? 'slide-left' : dir === 'right' ? 'slide-right' : '';
 
+    const modeHint = mode === 'spell'
+      ? '뜻을 보고 영어 철자를 입력해 보세요'
+      : mode === 'visual'
+        ? '이미지를 보고 영어 단어와 뜻을 떠올려 보세요'
+        : '뜻을 먼저 떠올린 뒤 확인하세요';
+
     $view.innerHTML = `<div class="study">
-      ${studyHead(title, `${curIdx + 1}/${total} · ${mode === 'spell' ? '뜻을 보고 영어 철자를 입력해 보세요' : '뜻을 먼저 떠올린 뒤 확인하세요'}`, ((curIdx + 1) / total) * 100)}
+      ${studyHead(title, `${curIdx + 1}/${total} · ${modeHint}`, ((curIdx + 1) / total) * 100)}
       <div class="swipe-hint">
         <button class="btn" id="btn-quiz-prev" ${curIdx === 0 ? 'disabled style="opacity:0.35"' : ''}>‹ 이전 단어</button>
         <span>👈 좌우 스와이프로 이동 👉</span>
@@ -620,11 +698,14 @@ function quiz(queue, kind, onFinish, title) {
         ${mode === 'spell'
           ? `<div class="meaning" style="font-size:28px">${esc(w.meaning)}</div>
              <input id="spell" placeholder="영어 단어를 입력하세요" autocomplete="off" autocapitalize="off" style="text-align:center;font-size:22px;max-width:400px;margin:0 auto"/>`
-          : `<div class="row"><div class="word">${esc(w.word)}</div><button class="icon-btn" id="btn-say">🔊</button></div>
-             ${w.pron ? `<div class="pron">${esc(w.pron)}</div>` : ''}`}
-        <div id="answer">${revealed ? '' : '<div class="hidden-box">🤔 뜻을 머릿속으로 먼저 떠올려 보세요</div>'}</div>
+          : mode === 'visual'
+            ? `<div class="word-img-card"><div class="word-img-wrap"><img src="${esc(cachedImg.src)}" alt="연상 이미지"/></div></div>`
+            : `<div class="row"><div class="word">${esc(w.word)}</div><button class="icon-btn" id="btn-say">🔊</button></div>
+               ${w.pron ? `<div class="pron">${esc(w.pron)}</div>` : ''}`}
+        <div id="answer">${revealed ? '' : `<div class="hidden-box">${mode === 'visual' ? '🖼 이 이미지가 뜻하는 영어 단어는 무엇일까요?' : '🤔 뜻을 머릿속으로 먼저 떠올려 보세요'}</div>`}</div>
+        <div id="hint-img-box"></div>
         <div id="actions" class="row">
-          ${revealed ? '' : '<button class="btn primary lg" id="btn-reveal">정답 확인 <span class="kbd">Space</span></button>'}
+          ${revealed ? '' : `${mode === 'recall' && (S().settings.imageMode || 'auto') !== 'off' ? '<button class="btn" id="btn-img-hint">🖼 이미지 힌트</button>' : ''}<button class="btn primary lg" id="btn-reveal">정답 확인 <span class="kbd">Space</span></button>`}
         </div>
       </div></div>`;
 
@@ -632,8 +713,18 @@ function quiz(queue, kind, onFinish, title) {
     if (mode === 'recall') {
       say();
       document.getElementById('btn-say').onclick = say;
-    } else {
+    } else if (mode === 'spell') {
       setTimeout(() => document.getElementById('spell')?.focus(), 50);
+    }
+
+    const btnHint = document.getElementById('btn-img-hint');
+    if (btnHint) {
+      btnHint.onclick = async () => {
+        btnHint.disabled = true;
+        const box = document.getElementById('hint-img-box');
+        const ai = S().ai[w.word] || null;
+        await renderWordImage(box, w, ai);
+      };
     }
 
     const goNext = () => {
@@ -667,10 +758,15 @@ function quiz(queue, kind, onFinish, title) {
         correct = v === w.word.toLowerCase();
         document.getElementById('spell').style.borderColor = correct ? 'var(--ok)' : 'var(--bad)';
         speak(w.word);
+      } else if (mode === 'visual') {
+        say();
       }
+      const hintBox = document.getElementById('hint-img-box');
+      if (hintBox) hintBox.innerHTML = '';
       document.getElementById('answer').innerHTML = `
-        ${mode === 'spell' ? `<div class="word" style="font-size:40px">${esc(w.word)}</div><div class="meaning" style="font-size:18px">${esc(w.meaning)}</div>` : `<div class="meaning" style="font-size:26px">${esc(w.meaning)}</div>`}
+        ${mode === 'spell' || mode === 'visual' ? `<div class="row"><div class="word" style="font-size:40px">${esc(w.word)}</div>${mode === 'visual' ? '<button class="icon-btn" id="btn-say-rev">🔊</button>' : ''}</div><div class="meaning" style="font-size:18px">${esc(w.meaning)}</div>` : `<div class="meaning" style="font-size:26px">${esc(w.meaning)}</div>`}
         <div class="insight" id="insight" style="margin-top:14px"></div>`;
+      if (mode === 'visual') document.getElementById('btn-say-rev')?.addEventListener('click', say);
       renderInsight(document.getElementById('insight'), w);
       document.getElementById('actions').innerHTML = `<div class="marks">
         <button class="m-no" id="btn-no">✗ 몰라요<small>복습 목록으로</small></button>
@@ -802,8 +898,32 @@ function settings() {
     <div class="field"><label>하루 새 단어 수</label><input type="number" id="set-daily" min="5" max="100" value="${s.daily}"/></div>
     <div class="field"><label>목표 기억률 (FSRS desired retention): <b id="ret-v">${Math.round(s.retention * 100)}%</b></label>
       <input type="range" id="set-ret" min="0.8" max="0.97" step="0.01" value="${s.retention}"/><small>연구 권장값 90%. 높일수록 복습이 잦아집니다.</small></div>
-    <div class="field"><label>Gemini API 키 (AI 예문)</label><input type="password" id="set-key" value="${esc(s.apiKey)}" placeholder="AIza..."/>
-      <small><a href="https://aistudio.google.com/apikey" target="_blank" style="color:var(--p2)">Google AI Studio</a>에서 무료 발급 · 브라우저에만 저장됩니다.</small></div>
+    <div class="field">
+      <label>Google API 키 (Credit · AI 예문 & 이미지)</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input type="password" id="set-key" value="${esc(s.apiKey)}" placeholder="AIza..."/>
+        <button class="btn" id="btn-test-key" type="button" style="white-space:nowrap">🔍 키 테스트</button>
+      </div>
+      <div id="key-test-msg" class="sub" style="font-size:13px;display:none"></div>
+      <small><a href="https://aistudio.google.com/apikey" target="_blank" style="color:var(--p2)">Google AI Studio</a>에서 API 키를 발급·등록하세요 (Google Cloud Billing/Credit 연결 키 사용 시 AI 이미지 생성 지원 · 기기에만 저장).</small>
+    </div>
+    <div class="field">
+      <label>단어 이미지 암기 방식</label>
+      <select id="set-img-mode">
+        <option value="auto" ${(s.imageMode || 'auto') === 'auto' ? 'selected' : ''}>자동 (AI 이미지 생성 우선 → 실패 시 검색)</option>
+        <option value="generate" ${s.imageMode === 'generate' ? 'selected' : ''}>AI 이미지 생성 (Google API Credit 사용)</option>
+        <option value="search" ${s.imageMode === 'search' ? 'selected' : ''}>이미지 검색 (Wikimedia / Google 검색)</option>
+        <option value="off" ${s.imageMode === 'off' ? 'selected' : ''}>사용 안 함</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:6px;font-weight:400;font-size:14px;cursor:pointer">
+        <input type="checkbox" id="set-visual-quiz" style="width:18px;height:18px;accent-color:var(--p1)" ${s.visualQuiz !== false ? 'checked' : ''}/>
+        복습 시 이미지를 보고 단어·뜻 떠올리기 문제 출제
+      </label>
+    </div>
+    <div class="field">
+      <label>Google Custom Search ID (선택 · 이미지 검색용)</label>
+      <input id="set-cx" value="${esc(s.searchCx || '')}" placeholder="비워두면 무료 Wikimedia Commons 이미지 검색 사용"/>
+    </div>
     <div class="field"><label>원어민 음성</label><select id="set-voice"><option value="">자동 (en-US)</option>${listVoices().map((v) => `<option ${v.name === s.voice ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select></div>
     <div class="field"><label>음성 속도: <b id="rate-v">${s.rate}</b></label><input type="range" id="set-rate" min="0.6" max="1.2" step="0.05" value="${s.rate}"/></div>
     <div class="field"><label>네이버 단어장 ID (wbId)</label><input id="set-wb" value="${esc(s.wbId || 'b06ed90bdee3585aaa75cb03db86beff')}"/></div>
@@ -829,7 +949,7 @@ function settings() {
       <a class="btn" href="${window.MemoraNative ? APK_URL : './Memora-debug.apk'}" download="Memora-debug.apk" target="_blank">📲 최신 위젯 APK 다운로드</a>
     </div>
     <h2>데이터</h2>
-    <div class="row" style="justify-content:flex-start"><button class="btn" id="btn-export">💾 백업 내보내기</button><label class="btn" for="imp">📂 백업 불러오기</label><input type="file" id="imp" accept=".json" hidden/></div>
+    <div class="row" style="justify-content:flex-start"><button class="btn" id="btn-export">💾 백업 내보내기</button><label class="btn" for="imp">📂 백업 불러오기</label><input type="file" id="imp" accept=".json" hidden/><button class="btn" id="btn-clear-img-cache">🗑 이미지 캐시 비우기</button></div>
     <button class="btn" id="btn-reset" style="margin-top:14px;color:var(--bad)">학습 기록 초기화</button>
     <h2 style="margin-top:28px">🔬 적용된 연구 원리</h2>
     <ul class="sub" style="line-height:1.9;padding-left:18px;font-size:14px">
@@ -843,8 +963,34 @@ function settings() {
   $('set-ret').oninput = (e) => ($('ret-v').textContent = Math.round(e.target.value * 100) + '%');
   $('set-rate').oninput = (e) => ($('rate-v').textContent = e.target.value);
   $('btn-save').onclick = () => {
-    Object.assign(s, { daily: +$('set-daily').value || 20, retention: +$('set-ret').value, apiKey: $('set-key').value.trim(), voice: $('set-voice').value, rate: +$('set-rate').value, wbId: $('set-wb').value.trim() });
+    Object.assign(s, {
+      daily: +$('set-daily').value || 20,
+      retention: +$('set-ret').value,
+      apiKey: $('set-key').value.trim(),
+      imageMode: $('set-img-mode').value,
+      visualQuiz: $('set-visual-quiz').checked,
+      searchCx: $('set-cx').value.trim(),
+      voice: $('set-voice').value,
+      rate: +$('set-rate').value,
+      wbId: $('set-wb').value.trim(),
+    });
     store.save(); toast('✅ 저장되었습니다');
+  };
+  $('btn-test-key').onclick = async () => {
+    const btn = $('btn-test-key');
+    const msgEl = $('key-test-msg');
+    btn.disabled = true;
+    btn.textContent = '테스트 중...';
+    const res = await testApiKey($('set-key').value);
+    btn.disabled = false;
+    btn.textContent = '🔍 키 테스트';
+    msgEl.style.display = 'block';
+    msgEl.style.color = res.ok ? 'var(--ok)' : 'var(--bad)';
+    msgEl.textContent = res.message;
+  };
+  $('btn-clear-img-cache').onclick = async () => {
+    await clearImageCache();
+    toast('🗑 저장된 단어 이미지 캐시를 비웠습니다');
   };
   $('btn-test-voice').onclick = () => speak('Consistent retrieval practice makes memories last.', { rate: +$('set-rate').value });
   $('btn-naver-pick-wb')?.addEventListener('click', openWordbookPicker);
